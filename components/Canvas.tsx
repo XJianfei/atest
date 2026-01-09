@@ -94,7 +94,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       }
   }, [triggerDownload]);
 
-  const renderCurrentStroke = useCallback(() => {
+  const renderCurrentStroke = useCallback((finalize: boolean = false) => {
     const canvas = tempCanvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -106,16 +106,29 @@ export const Canvas: React.FC<CanvasProps> = ({
     const rawPoints = [...pointsRef.current];
     if (rawPoints.length < 2) return;
 
-    // Apply a milder taper to the start so it's not too sharp/thin.
+    // Apply tapering logic
     const points = rawPoints.map((p, i) => {
         let taperedPressure = p.pressure || 0.5;
-        const taperDist = 12; 
-        if (i < taperDist) {
-            // Start from 50% pressure and ramp up to 100%
-            // This prevents the "needle" look while still having a soft entry.
-            const t = i / taperDist;
+        
+        // 1. Start Taper (Always active)
+        const startTaperDist = 12; 
+        if (i < startTaperDist) {
+            const t = i / startTaperDist;
             taperedPressure *= (0.5 + 0.5 * t); 
         }
+
+        // 2. End Taper (Applied only on lift/finalize)
+        if (finalize) {
+            const endTaperDist = 8;
+            if (i > rawPoints.length - endTaperDist) {
+                const distToEnd = rawPoints.length - 1 - i;
+                const t = distToEnd / endTaperDist; 
+                // Increased floor to 70% to prevent it being too thin
+                const floor = 0.7;
+                taperedPressure *= (floor + (1 - floor) * t); 
+            }
+        }
+
         return { ...p, pressure: taperedPressure };
     });
 
@@ -125,19 +138,14 @@ export const Canvas: React.FC<CanvasProps> = ({
     ctx.beginPath();
     ctx.fillStyle = options.color;
 
-    // Helper to calculate tip position
-    // We project out from the center point by a factor of the radius.
-    // Factor 1.0 = Semi-circle (approx). Factor > 1.0 = Pointier.
     const getTipPoint = (curr: Point, next: Point, width: number) => {
-        const dir = normalize(subtract(curr, next)); // Vector pointing OUT from the stroke
+        const dir = normalize(subtract(curr, next)); 
         const radius = width / 2;
-        // 1.2 gives a nice "nib" shape - rounded but slightly elongated
-        const tipVector = multiply(dir, radius * 1.2); 
+        const tipVector = multiply(dir, radius * 1.1); 
         return add(curr, tipVector);
     };
 
     // --- Start Cap ---
-    // From Right[0] -> Curve through Tip -> To Left[0]
     const p0 = points[0];
     const p1 = points[1];
     const width0 = options.minWidth + (options.maxWidth - options.minWidth) * (p0.pressure || 0.5);
@@ -150,7 +158,6 @@ export const Canvas: React.FC<CanvasProps> = ({
     drawSmoothCurve(ctx, left);
 
     // --- End Cap ---
-    // From Left[Last] -> Curve through Tip -> To Right[Last]
     const lastIdx = points.length - 1;
     const pLast = points[lastIdx];
     const pPrev = points[lastIdx - 1];
@@ -184,7 +191,6 @@ export const Canvas: React.FC<CanvasProps> = ({
     setIsDrawing(true);
     saveState();
     const pt = getPointFromEvent(e);
-    // Start with a moderate pressure, not 0.1, to avoid the "thin wire" start.
     pt.pressure = 0.4; 
     pointsRef.current = [pt];
   };
@@ -201,20 +207,21 @@ export const Canvas: React.FC<CanvasProps> = ({
     const maxVelocity = 4.0;
     const normalizedVelocity = Math.min(velocity, maxVelocity) / maxVelocity;
     
-    // Fast = Thin, Slow = Thick
     const targetPressure = 1 - normalizedVelocity;
-    
-    // Low alpha for smoother pressure transitions
     const alpha = 0.15; 
     newPt.pressure = ((lastPt.pressure || 0.5) * (1 - alpha)) + (targetPressure * alpha);
     
     pointsRef.current.push(newPt);
-    renderCurrentStroke();
+    renderCurrentStroke(false);
   }, [isDrawing, renderCurrentStroke]);
 
   const handleEnd = useCallback(() => {
     if (!isDrawing) return;
     setIsDrawing(false);
+    
+    // Apply final end taper immediately on lift
+    renderCurrentStroke(true);
+
     const mainCtx = canvasRef.current?.getContext('2d');
     const tempCanvas = tempCanvasRef.current;
     if (mainCtx && tempCanvas) {
@@ -224,7 +231,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         if (tempCtx) tempCtx.clearRect(0, 0, tempCanvas.width / dpr, tempCanvas.height / dpr);
     }
     pointsRef.current = [];
-  }, [isDrawing]);
+  }, [isDrawing, renderCurrentStroke]);
 
   useEffect(() => {
       if (isDrawing) {

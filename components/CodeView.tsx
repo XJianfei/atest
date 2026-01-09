@@ -9,32 +9,44 @@ data class StrokePoint(val x: Float, val y: Float, val pressure: Float)
 class InkPathGenerator {
     
     /**
-     * Generates a stroke path with "Nib-like" rounded caps using Quadratic Bezier curves.
+     * Generates a stroke path with nib-like caps and refined tapering.
+     * Includes start ease-in and a subtle 70% floor end flick.
      */
     fun generateStrokePath(points: List<StrokePoint>, minWidth: Float, maxWidth: Float): Path {
         val path = Path()
         if (points.size < 2) return path
 
-        // Taper Start only (Linear ease-in from 50%)
+        // Taper Start (Ease-in from 50%) and End (Flick to 70%)
         val processedPoints = points.mapIndexed { i, p ->
             var tp = p.pressure
-            val startTaper = 12
-            if (i < startTaper) {
-                val t = i.toFloat() / startTaper
+            
+            // Start Taper: Preserves the robust entry ramp
+            val startTaperLen = 12
+            if (i < startTaperLen) {
+                val t = i.toFloat() / startTaperLen
                 tp *= (0.5f + 0.5f * t)
             }
+            
+            // End Taper: Subtle flick narrowed to a floor of 70%
+            // Only applied to the very tail of the stroke
+            val endTaperLen = 8
+            if (i > points.size - endTaperLen) {
+                val distToEnd = points.size - 1 - i
+                val t = distToEnd.toFloat() / endTaperLen
+                val floor = 0.7f
+                tp *= (floor + (1f - floor) * t)
+            }
+            
             p.copy(pressure = tp)
         }
 
         val leftPoints = mutableListOf<Pair<Float, Float>>()
         val rightPoints = mutableListOf<Pair<Float, Float>>()
 
-        // --- Calculate Outline Points ---
         for (i in processedPoints.indices) {
             val curr = processedPoints[i]
             val dirX: Float; val dirY: Float
 
-            // Calculate Tangent
             if (i == 0) {
                 val next = processedPoints[i + 1]; val dx = next.x - curr.x; val dy = next.y - curr.y
                 val len = sqrt(dx * dx + dy * dy); dirX = dx / len; dirY = dy / len
@@ -57,40 +69,30 @@ class InkPathGenerator {
             rightPoints.add(Pair(curr.x - normX * hw, curr.y - normY * hw))
         }
 
-        // --- Helper to get Tip Control Point ---
         fun getTipPoint(curr: StrokePoint, other: StrokePoint, w: Float): Pair<Float, Float> {
             val dx = curr.x - other.x
             val dy = curr.y - other.y
             val len = sqrt(dx*dx + dy*dy)
             val nx = dx / len; val ny = dy / len
-            // 1.2 factor for slight elongation (Nib shape)
-            val tipLen = (w / 2f) * 1.2f 
-            return Pair(curr.x + nx * tipLen, curr.y + ny * tipLen)
+            return Pair(curr.x + nx * (w / 2f) * 1.1f, curr.y + ny * (w / 2f) * 1.1f)
         }
 
-        // --- Start Cap ---
         val p0 = processedPoints[0]
         val p1 = processedPoints[1]
         val w0 = minWidth + (maxWidth - minWidth) * p0.pressure
         val startTip = getTipPoint(p0, p1, w0)
         
         path.moveTo(rightPoints[0].first, rightPoints[0].second)
-        // Curve from Right -> Tip -> Left
         path.quadTo(startTip.first, startTip.second, leftPoints[0].first, leftPoints[0].second)
 
-        // --- Body Forward ---
         drawSmoothCurve(path, leftPoints, false)
 
-        // --- End Cap ---
         val pLast = processedPoints.last()
         val pPrev = processedPoints[processedPoints.size - 2]
         val wLast = minWidth + (maxWidth - minWidth) * pLast.pressure
         val endTip = getTipPoint(pLast, pPrev, wLast)
         
-        // Curve from Left -> Tip -> Right
         path.quadTo(endTip.first, endTip.second, rightPoints.last().first, rightPoints.last().second)
-
-        // --- Body Backward ---
         drawSmoothCurve(path, rightPoints.asReversed(), false)
 
         path.close()
