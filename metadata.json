@@ -1,0 +1,5 @@
+{
+  "name": "InkFlow Studio",
+  "description": "A digital calligraphy sketchbook simulating fountain pen physics with velocity-based line thickness.",
+  "requestFramePermissions": []
+}
