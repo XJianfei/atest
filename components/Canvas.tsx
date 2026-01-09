@@ -1,6 +1,6 @@
 import React, { useRef, useEffect, useState, useCallback } from 'react';
 import { Point, StrokeOption } from '../types';
-import { getDistance, getStrokeOutlinePoints, drawSmoothCurve } from '../utils/geometry';
+import { getDistance, getStrokeOutlinePoints, drawSmoothCurve, normalize, subtract, add, multiply } from '../utils/geometry';
 
 interface CanvasProps {
   options: StrokeOption;
@@ -106,12 +106,16 @@ export const Canvas: React.FC<CanvasProps> = ({
     const rawPoints = [...pointsRef.current];
     if (rawPoints.length < 2) return;
 
-    // Apply tapering to pressure at both ends to ensure natural rounding
+    // Apply a milder taper to the start so it's not too sharp/thin.
     const points = rawPoints.map((p, i) => {
         let taperedPressure = p.pressure || 0.5;
-        const taperDist = 5; // taper over 5 points
-        if (i < taperDist) taperedPressure *= (i / taperDist);
-        if (i > rawPoints.length - taperDist) taperedPressure *= ((rawPoints.length - 1 - i) / taperDist);
+        const taperDist = 12; 
+        if (i < taperDist) {
+            // Start from 50% pressure and ramp up to 100%
+            // This prevents the "needle" look while still having a soft entry.
+            const t = i / taperDist;
+            taperedPressure *= (0.5 + 0.5 * t); 
+        }
         return { ...p, pressure: taperedPressure };
     });
 
@@ -121,44 +125,42 @@ export const Canvas: React.FC<CanvasProps> = ({
     ctx.beginPath();
     ctx.fillStyle = options.color;
 
-    // Start of the stroke
-    const startP = points[0];
-    const nextP = points[1];
-    const startDx = startP.x - nextP.x;
-    const startDy = startP.y - nextP.y;
-    const startDist = Math.sqrt(startDx * startDx + startDy * startDy);
-    
-    // Project a point backwards to create a rounded "lead-in"
-    const startProj = {
-        x: startP.x + (startDx / (startDist || 1)) * 2,
-        y: startP.y + (startDy / (startDist || 1)) * 2
+    // Helper to calculate tip position
+    // We project out from the center point by a factor of the radius.
+    // Factor 1.0 = Semi-circle (approx). Factor > 1.0 = Pointier.
+    const getTipPoint = (curr: Point, next: Point, width: number) => {
+        const dir = normalize(subtract(curr, next)); // Vector pointing OUT from the stroke
+        const radius = width / 2;
+        // 1.2 gives a nice "nib" shape - rounded but slightly elongated
+        const tipVector = multiply(dir, radius * 1.2); 
+        return add(curr, tipVector);
     };
 
-    ctx.moveTo(startProj.x, startProj.y);
+    // --- Start Cap ---
+    // From Right[0] -> Curve through Tip -> To Left[0]
+    const p0 = points[0];
+    const p1 = points[1];
+    const width0 = options.minWidth + (options.maxWidth - options.minWidth) * (p0.pressure || 0.5);
+    const startTip = getTipPoint(p0, p1, width0);
     
-    // Curve into the left boundary
-    ctx.quadraticCurveTo(left[0].x, left[0].y, (left[0].x + left[1].x) / 2, (left[0].y + left[1].y) / 2);
-    drawSmoothCurve(ctx, left.slice(1));
+    ctx.moveTo(right[0].x, right[0].y);
+    ctx.quadraticCurveTo(startTip.x, startTip.y, left[0].x, left[0].y);
 
-    // End of the stroke
-    const endP = points[points.length - 1];
-    const prevP = points[points.length - 2];
-    const endDx = endP.x - prevP.x;
-    const endDy = endP.y - prevP.y;
-    const endDist = Math.sqrt(endDx * endDx + endDy * endDy);
-    
-    // Project a point forwards to create a rounded "lead-out"
-    const endProj = {
-        x: endP.x + (endDx / (endDist || 1)) * 2,
-        y: endP.y + (endDy / (endDist || 1)) * 2
-    };
+    // --- Body (Forward) ---
+    drawSmoothCurve(ctx, left);
 
-    ctx.lineTo(endProj.x, endProj.y);
+    // --- End Cap ---
+    // From Left[Last] -> Curve through Tip -> To Right[Last]
+    const lastIdx = points.length - 1;
+    const pLast = points[lastIdx];
+    const pPrev = points[lastIdx - 1];
+    const widthLast = options.minWidth + (options.maxWidth - options.minWidth) * (pLast.pressure || 0.5);
+    const endTip = getTipPoint(pLast, pPrev, widthLast);
 
-    // Curve back into the right boundary
-    const revRight = [...right].reverse();
-    ctx.quadraticCurveTo(revRight[0].x, revRight[0].y, (revRight[0].x + revRight[1].x) / 2, (revRight[0].y + revRight[1].y) / 2);
-    drawSmoothCurve(ctx, revRight.slice(1));
+    ctx.quadraticCurveTo(endTip.x, endTip.y, right[lastIdx].x, right[lastIdx].y);
+
+    // --- Body (Return) ---
+    drawSmoothCurve(ctx, [...right].reverse());
 
     ctx.closePath();
     ctx.fill();
@@ -182,7 +184,8 @@ export const Canvas: React.FC<CanvasProps> = ({
     setIsDrawing(true);
     saveState();
     const pt = getPointFromEvent(e);
-    pt.pressure = 0.1;
+    // Start with a moderate pressure, not 0.1, to avoid the "thin wire" start.
+    pt.pressure = 0.4; 
     pointsRef.current = [pt];
   };
 
@@ -191,13 +194,18 @@ export const Canvas: React.FC<CanvasProps> = ({
     const newPt = getPointFromEvent(e);
     const lastPt = pointsRef.current[pointsRef.current.length - 1];
     const dist = getDistance(lastPt, newPt);
-    if (dist < 1.5) return;
+    
+    if (dist < 1) return;
 
     const velocity = dist / (newPt.time - lastPt.time || 1);
     const maxVelocity = 4.0;
     const normalizedVelocity = Math.min(velocity, maxVelocity) / maxVelocity;
+    
+    // Fast = Thin, Slow = Thick
     const targetPressure = 1 - normalizedVelocity;
-    const alpha = 0.15;
+    
+    // Low alpha for smoother pressure transitions
+    const alpha = 0.15; 
     newPt.pressure = ((lastPt.pressure || 0.5) * (1 - alpha)) + (targetPressure * alpha);
     
     pointsRef.current.push(newPt);
@@ -238,8 +246,8 @@ export const Canvas: React.FC<CanvasProps> = ({
       <canvas ref={canvasRef} className="absolute inset-0 pointer-events-none" />
       <canvas ref={tempCanvasRef} className="absolute inset-0 pointer-events-none" />
       {historyRef.current.length === 0 && !isDrawing && (
-          <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 text-stone-200 pointer-events-none text-3xl font-bold italic opacity-30 select-none uppercase tracking-widest">
-              InkFlow
+          <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 text-stone-300 pointer-events-none text-2xl font-light italic opacity-40 select-none tracking-widest font-serif">
+              Write beautifully...
           </div>
       )}
     </div>
