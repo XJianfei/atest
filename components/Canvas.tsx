@@ -103,29 +103,84 @@ export const Canvas: React.FC<CanvasProps> = ({
     const dpr = window.devicePixelRatio || 1;
     ctx.clearRect(0, 0, canvas.width / dpr, canvas.height / dpr);
 
-    const rawPoints = [...pointsRef.current];
+    let rawPoints = [...pointsRef.current];
     if (rawPoints.length < 2) return;
+
+    // Advanced geometry cleaning for final stroke
+    if (finalize) {
+        // 1. Min-Distance Filtering: Remove clustered points
+        // This solves the issue of "dense points" when moving slowly.
+        const simplified: Point[] = [rawPoints[0]];
+        for (let i = 1; i < rawPoints.length; i++) {
+            const dist = getDistance(rawPoints[i], simplified[simplified.length - 1]);
+            // Enforce at least 2.5px distance between points for the final curve
+            if (dist >= 2.5) { 
+                simplified.push(rawPoints[i]);
+            }
+        }
+        
+        // Ensure we didn't lose the very last point unless it was super close
+        if (rawPoints.length > 1 && getDistance(rawPoints[rawPoints.length-1], simplified[simplified.length-1]) > 0.5) {
+             simplified.push(rawPoints[rawPoints.length-1]);
+        }
+        
+        // 2. Anti-Hook: Remove backward jitters at the end
+        // Often when lifting, the pen moves slightly back or sideways.
+        let attempts = 2; 
+        while (simplified.length > 3 && attempts > 0) {
+            const n = simplified.length;
+            const pLast = simplified[n-1];
+            const pPrev = simplified[n-2];
+            const pPrev2 = simplified[n-3];
+            
+            const v1 = subtract(pPrev, pPrev2);
+            const v2 = subtract(pLast, pPrev);
+            
+            const dot = v1.x * v2.x + v1.y * v2.y;
+            const m1 = Math.sqrt(v1.x*v1.x + v1.y*v1.y);
+            const m2 = Math.sqrt(v2.x*v2.x + v2.y*v2.y);
+            
+            // If angle > 90 degrees (dot < 0), it's definitely a hook.
+            if (m1 > 0 && m2 > 0 && (dot / (m1 * m2) < 0)) {
+                simplified.pop();
+                attempts--;
+            } else {
+                break;
+            }
+        }
+
+        rawPoints = simplified;
+    }
+
+    // Recalculate basic distances for the cleaned path
+    const totalDistances: number[] = [0];
+    for (let i = 1; i < rawPoints.length; i++) {
+        totalDistances[i] = totalDistances[i - 1] + getDistance(rawPoints[i], rawPoints[i - 1]);
+    }
+    const totalStrokeLength = totalDistances[totalDistances.length - 1];
 
     // Apply tapering logic
     const points = rawPoints.map((p, i) => {
         let taperedPressure = p.pressure || 0.5;
         
-        // 1. Start Taper (Always active)
-        const startTaperDist = 12; 
-        if (i < startTaperDist) {
-            const t = i / startTaperDist;
+        // 1. Start Taper (Distance-based)
+        const startTaperDist = 15; 
+        if (totalDistances[i] < startTaperDist) {
+            const t = totalDistances[i] / startTaperDist;
             taperedPressure *= (0.5 + 0.5 * t); 
         }
 
-        // 2. End Taper (Applied only on lift/finalize)
+        // 2. End Taper (Distance-based, applied only on finalize)
         if (finalize) {
-            const endTaperDist = 8;
-            if (i > rawPoints.length - endTaperDist) {
-                const distToEnd = rawPoints.length - 1 - i;
-                const t = distToEnd / endTaperDist; 
-                // Increased floor to 70% to prevent it being too thin
-                const floor = 0.7;
-                taperedPressure *= (floor + (1 - floor) * t); 
+            const endTaperDist = 20; // Slightly reduced distance for sharper exit
+            const distFromEnd = totalStrokeLength - totalDistances[i];
+            
+            if (distFromEnd < endTaperDist) {
+                const t = distFromEnd / endTaperDist;
+                // Easing function for smoother drop
+                const easeT = t * (2 - t); // Ease out
+                const floor = 0.65; // Slight adjustment to floor
+                taperedPressure *= (floor + (1 - floor) * easeT);
             }
         }
 
@@ -201,7 +256,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     const lastPt = pointsRef.current[pointsRef.current.length - 1];
     const dist = getDistance(lastPt, newPt);
     
-    if (dist < 1) return;
+    if (dist < 1.5) return;
 
     const velocity = dist / (newPt.time - lastPt.time || 1);
     const maxVelocity = 4.0;
@@ -219,7 +274,6 @@ export const Canvas: React.FC<CanvasProps> = ({
     if (!isDrawing) return;
     setIsDrawing(false);
     
-    // Apply final end taper immediately on lift
     renderCurrentStroke(true);
 
     const mainCtx = canvasRef.current?.getContext('2d');
